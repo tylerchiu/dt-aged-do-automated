@@ -1,79 +1,110 @@
-# order_status_automation_app.py
-
 import streamlit as st
 import pandas as pd
-import xml.etree.ElementTree as ET
-import paramiko
-import io
-import os
-from zipfile import ZipFile
+import oracledb  # replaces cx_Oracle
+import snowflake.connector
 from dotenv import load_dotenv
+import os
 
-# ---------- LOAD ENVIRONMENT VARIABLES ----------
+# Load environment variables
 load_dotenv()
 
-# ---------- SETTINGS ----------
-# Use environment variables for sensitive information
-SFTP_HOST = os.getenv("SFTP_HOST")
-SFTP_USER = os.getenv("SFTP_USER")
-SFTP_PASS = os.getenv("SFTP_PASS")
-SFTP_TARGET_PATH = os.getenv("SFTP_TARGET_PATH", "/upload")
+# --- CONFIGURATION ---
+MANHATTAN_DB_CONFIG = {
+    'user': os.getenv('ORACLE_USER'),
+    'password': os.getenv('ORACLE_PASSWORD'),
+    'dsn': os.getenv('ORACLE_DSN')
+}
 
-# ---------- STREAMLIT UI ----------
-st.title("Order Status Comparison & Update Tool")
+SAP_SNOWFLAKE_CONFIG = {
+    'user': os.getenv('SNOWFLAKE_USER'),
+    'password': os.getenv('SNOWFLAKE_PASSWORD'),
+    'account': os.getenv('SNOWFLAKE_ACCOUNT'),
+    'warehouse': os.getenv('SNOWFLAKE_WAREHOUSE'),
+    'database': os.getenv('SNOWFLAKE_DATABASE'),
+    'schema': os.getenv('SNOWFLAKE_SCHEMA')
+}
 
-st.header("Step 1: Upload Data")
-dom_file = st.file_uploader("Upload Manhattan DOM/WMS data (CSV)", type="csv")
-sap_file = st.file_uploader("Upload SAP export data (CSV)", type="csv")
+# --- QUERY STRINGS ---
+MANHATTAN_QUERY = """
+-- Your full Oracle Manhattan query goes here
+SELECT * FROM YOUR_MANHATTAN_VIEW_OR_QUERY
+"""
 
-if dom_file and sap_file:
-    df_dom = pd.read_csv(dom_file)
-    df_sap = pd.read_csv(sap_file)
+VBFA_QUERY_TEMPLATE = """
+SELECT VBELV AS preceding_doc, POSNV AS preceding_item, VBELN AS delivery_number
+FROM VBFA
+WHERE VBELV IN ({})
+AND VBTYP_N = 'J'
+"""
 
-    st.success("Files uploaded successfully!")
-    
-    st.header("Step 2: Compare Order Statuses")
-    key_col = st.text_input("Order ID column name", value="OrderID")
-    status_dom_col = st.text_input("DOM Status column name", value="Status_DOM")
-    status_sap_col = st.text_input("SAP Status column name", value="Status_SAP")
+LIKP_QUERY_TEMPLATE = """
+SELECT VBELN AS delivery_number, GBSTK AS delivery_status
+FROM LIKP
+WHERE VBELN IN ({})
+"""
 
-    if st.button("Run Comparison"):
-        merged = df_dom.merge(df_sap, on=key_col, suffixes=("_DOM", "_SAP"))
-        mismatches = merged[merged[status_dom_col] != merged[status_sap_col]]
-        st.dataframe(mismatches)
+# --- HELPER FUNCTIONS ---
+def get_manhattan_data():
+    with oracledb.connect(**MANHATTAN_DB_CONFIG) as conn:
+        df = pd.read_sql(MANHATTAN_QUERY, con=conn)
+    return df
 
-        st.session_state["mismatches"] = mismatches
+def get_vbfa_data(purchase_orders):
+    placeholders = ', '.join([f"'{po}'" for po in purchase_orders])
+    query = VBFA_QUERY_TEMPLATE.format(placeholders)
+    conn = snowflake.connector.connect(**SAP_SNOWFLAKE_CONFIG)
+    df = pd.read_sql(query, conn)
+    conn.close()
+    return df
 
-    st.header("Step 3: Generate XML")
-    if "mismatches" in st.session_state:
-        mismatches = st.session_state["mismatches"]
+def get_likp_data(delivery_numbers):
+    placeholders = ', '.join([f"'{d}'" for d in delivery_numbers])
+    query = LIKP_QUERY_TEMPLATE.format(placeholders)
+    conn = snowflake.connector.connect(**SAP_SNOWFLAKE_CONFIG)
+    df = pd.read_sql(query, conn)
+    conn.close()
+    return df
 
-        xml_bytes = io.BytesIO()
-        root = ET.Element("Orders")
-        for _, row in mismatches.iterrows():
-            order = ET.SubElement(root, "Order")
-            ET.SubElement(order, "OrderID").text = str(row[key_col])
-            ET.SubElement(order, "NewStatus").text = row[status_sap_col]
+def merge_all(manhattan_df, vbfa_df, likp_df):
+    manhattan_df['Order_Line'] = manhattan_df['purchase order id'].astype(str) + '-' + manhattan_df['po line id'].astype(str)
+    vbfa_df['Order_Line'] = vbfa_df['preceding_doc'].astype(str) + '-' + vbfa_df['preceding_item'].astype(str)
+    merged = manhattan_df.merge(vbfa_df[['Order_Line', 'delivery_number']], on='Order_Line', how='left')
+    final = merged.merge(likp_df, on='delivery_number', how='left')
+    return final
 
-        tree = ET.ElementTree(root)
-        tree.write(xml_bytes, encoding="utf-8", xml_declaration=True)
-        xml_bytes.seek(0)
+def filter_completed(df):
+    return df[df['delivery_status'] == 'C']
 
-        st.download_button("Download XML", data=xml_bytes, file_name="order_updates.xml")
+# --- STREAMLIT APP UI ---
+st.title("Aged Orders & SAP Delivery Checker")
 
-        st.header("Step 4: Upload to SFTP")
-        if st.button("Upload to SFTP"):
-            try:
-                ssh = paramiko.SSHClient()
-                ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-                ssh.connect(SFTP_HOST, username=SFTP_USER, password=SFTP_PASS)
+if st.button("Run Oracle Manhattan Query"):
+    with st.spinner("Fetching Manhattan data..."):
+        manhattan_df = get_manhattan_data()
+        st.success(f"Retrieved {len(manhattan_df)} rows.")
+        st.dataframe(manhattan_df.head())
 
-                sftp = ssh.open_sftp()
-                remote_path = os.path.join(SFTP_TARGET_PATH, "order_updates.xml")
-                sftp.putfo(xml_bytes, remote_path)
-                sftp.close()
-                ssh.close()
+    purchase_orders = manhattan_df['purchase order id'].drop_duplicates().tolist()
+    if st.button("Fetch VBFA Data"):
+        with st.spinner("Fetching VBFA delivery mappings..."):
+            vbfa_df = get_vbfa_data(purchase_orders)
+            st.success(f"Found {len(vbfa_df)} VBFA records.")
+            st.dataframe(vbfa_df.head())
 
-                st.success("Upload successful!")
-            except Exception as e:
-                st.error(f"SFTP upload failed: {e}")
+        delivery_numbers = vbfa_df['delivery_number'].drop_duplicates().tolist()
+        if st.button("Fetch LIKP Statuses"):
+            with st.spinner("Fetching LIKP statuses..."):
+                likp_df = get_likp_data(delivery_numbers)
+                st.success(f"Retrieved {len(likp_df)} LIKP records.")
+                st.dataframe(likp_df.head())
+
+            st.subheader("Merging Everything")
+            merged_df = merge_all(manhattan_df, vbfa_df, likp_df)
+            st.dataframe(merged_df.head())
+
+            st.download_button("Download Full Dataset", merged_df.to_csv(index=False), file_name="merged_data.csv")
+
+            completed_df = filter_completed(merged_df)
+            st.subheader("Orders with Completed Deliveries")
+            st.dataframe(completed_df)
+            st.download_button("Download Completed Only", completed_df.to_csv(index=False), file_name="completed_only.csv")
